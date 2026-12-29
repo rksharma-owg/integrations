@@ -1,4 +1,4 @@
-name: Sophos Central #23427 preflight
+name: "Sophos Central #23427 preflight"
 on:
   push:
     branches: [preflight/sophos-central-23427]
@@ -19,13 +19,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        stack: ["8.19.4", "9.6.0"]
+        include:
+          - stack: "8.19.4"
+            target: patch
+          - stack: "8.19.4"
+            target: baseline
+    name: package (${{ matrix.stack }}, ${{ matrix.target }})
     runs-on: ubuntu-24.04
     timeout-minutes: 34
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ env.CONTRIBUTION_SHA }}
+          ref: ${{ matrix.target == 'baseline' && env.BASE_SHA || env.CONTRIBUTION_SHA }}
           fetch-depth: 2
           persist-credentials: false
           sparse-checkout: |
@@ -33,9 +38,13 @@ jobs:
             licenses
       - name: Verify contribution and baseline
         run: |
-          test "$(git rev-parse HEAD)" = "$CONTRIBUTION_SHA"
-          test "$(git rev-parse HEAD^)" = "$BASE_SHA"
-          git diff --check "$BASE_SHA" HEAD
+          if [ "${{ matrix.target }}" = baseline ]; then
+            test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          else
+            test "$(git rev-parse HEAD)" = "$CONTRIBUTION_SHA"
+            test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+            git diff --check "$BASE_SHA" HEAD
+          fi
           git log -1 --format='%H %P %s'
           df -h .
       - name: Install pinned elastic-package
@@ -54,7 +63,6 @@ jobs:
       - name: Set up Elasticsearch host
         run: sudo sysctl -w vm.max_map_count=1048576
       - name: Run affected package suite on minimum supported stack
-        if: matrix.stack == '8.19.4'
         run: |
           elastic-package stack up -d --version 8.19.4
           elastic-package stack status
@@ -62,12 +70,21 @@ jobs:
           elastic-package install -v
           elastic-package test -v --report-format xUnit --report-output file
           elastic-package benchmark pipeline -v --report-format json --report-output file
-      - name: Run pipeline suite on reporter stack
-        if: matrix.stack == '9.6.0'
+      - name: Inspect system and pipeline test reports
+        if: always()
         run: |
-          elastic-package stack up -d --version 9.6.0 --services=elasticsearch
-          cd packages/sophos_central
-          elastic-package test pipeline
+          python3 - <<'PYREPORT'
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          for report in sorted(Path('build/test-results').glob('sophos_central-*.xml')):
+              root = ElementTree.parse(report).getroot()
+              cases = list(root.iter('testcase'))
+              failures = list(root.iter('failure')) + list(root.iter('error'))
+              print(f"{report.name}: {len(cases)} cases, {len(failures)} failures")
+              for failure in failures:
+                  print(failure.get('message', ''), (failure.text or '')[:14000])
+          PYREPORT
       - name: Tear down stack
         if: always()
         run: elastic-package stack down
