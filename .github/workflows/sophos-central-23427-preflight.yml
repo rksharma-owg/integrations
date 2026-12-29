@@ -1,0 +1,73 @@
+name: Sophos Central #23427 preflight
+on:
+  push:
+    branches: [preflight/sophos-central-23427]
+permissions:
+  contents: read
+env:
+  CONTRIBUTION_SHA: bc4e202bb7c8e3e4df2744d5a07e9fcbcaae3ba0
+  BASE_SHA: 3c6be0332712bd98ae3c108920dac61f2153a699
+  ELASTIC_PACKAGE_CHECK_UPDATE_DISABLED: "true"
+  ELASTIC_PACKAGE_COMPOSE_DISABLE_VERBOSE_OUTPUT: "true"
+  ELASTIC_PACKAGE_TEST_ENABLE_INDEPENDENT_AGENT: "true"
+  ELASTIC_PACKAGE_MAXIMUM_NUMBER_PARALLEL_TESTS: "5"
+  ELASTIC_PACKAGE_TEST_SETUP_REATTEMPTS: "1"
+  COMPOSE_ANSI: never
+  COMPOSE_PROGRESS: plain
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: ["8.19.4", "9.6.0"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 34
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.CONTRIBUTION_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout: |
+            packages/sophos_central
+            licenses
+      - name: Verify contribution and baseline
+        run: |
+          test "$(git rev-parse HEAD)" = "$CONTRIBUTION_SHA"
+          test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+          git diff --check "$BASE_SHA" HEAD
+          git log -1 --format='%H %P %s'
+          df -h .
+      - name: Install pinned elastic-package
+        run: |
+          curl --fail --silent --show-error --location --retry 3 https://github.com/elastic/elastic-package/releases/download/v0.128.0/elastic-package_0.128.0_linux_amd64.tar.gz -o "$RUNNER_TEMP/elastic-package.tgz"
+          mkdir "$RUNNER_TEMP/elastic-package-bin"
+          tar -xzf "$RUNNER_TEMP/elastic-package.tgz" -C "$RUNNER_TEMP/elastic-package-bin"
+          echo "$RUNNER_TEMP/elastic-package-bin" >> "$GITHUB_PATH"
+          echo "ELASTIC_PACKAGE_DATA_HOME=$RUNNER_TEMP/elastic-package-config" >> "$GITHUB_ENV"
+      - name: Lint, format check and build
+        working-directory: packages/sophos_central
+        run: |
+          elastic-package version
+          ELASTIC_PACKAGE_REPOSITORY_LICENSE=licenses/Elastic-2.0.txt elastic-package check -v
+          git diff --exit-code
+      - name: Set up Elasticsearch host
+        run: sudo sysctl -w vm.max_map_count=1048576
+      - name: Run affected package suite on minimum supported stack
+        if: matrix.stack == '8.19.4'
+        run: |
+          elastic-package stack up -d --version 8.19.4
+          elastic-package stack status
+          cd packages/sophos_central
+          elastic-package install -v
+          elastic-package test -v --report-format xUnit --report-output file
+          elastic-package benchmark pipeline -v --report-format json --report-output file
+      - name: Run pipeline suite on reporter stack
+        if: matrix.stack == '9.6.0'
+        run: |
+          elastic-package stack up -d --version 9.6.0 --services=elasticsearch
+          cd packages/sophos_central
+          elastic-package test pipeline
+      - name: Tear down stack
+        if: always()
+        run: elastic-package stack down
